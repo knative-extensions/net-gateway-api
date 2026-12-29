@@ -97,6 +97,10 @@ func (l *Listers) GetHTTPRouteLister() gatewaylisters.HTTPRouteLister {
 	return gatewaylisters.NewHTTPRouteLister(l.IndexerFor(&gatewayv1.HTTPRoute{}))
 }
 
+func (l *Listers) GetBackendTLSPolicyLister() gatewaylisters.BackendTLSPolicyLister {
+	return gatewaylisters.NewBackendTLSPolicyLister(l.IndexerFor(&gatewayv1.BackendTLSPolicy{}))
+}
+
 // GetEndpointsLister get lister for K8s Endpoints resource.
 func (l *Listers) GetEndpointsLister() corev1listers.EndpointsLister {
 	return corev1listers.NewEndpointsLister(l.IndexerFor(&corev1.Endpoints{}))

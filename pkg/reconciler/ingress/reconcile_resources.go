@@ -147,7 +147,10 @@ func (c *Reconciler) reconcileHTTPRouteUpdate(
 	}
 	newBackends, oldBackends := computeProbeTargets(httproute, desiredRoute)
 
-	if wasTransitionProbe && probeHash == hash && probe.Ready {
+	if !config.FromContext(ctx).Network.SystemInternalTLSEnabled() && isTLSRollback(ing.Namespace, rule, newBackends, oldBackends) {
+		// Probe the desired HTTP route directly, retaining trust until it is ready.
+		desired = desiredRoute
+	} else if wasTransitionProbe && probeHash == hash && probe.Ready {
 		desired = desiredRoute
 	} else if wasEndpointProbe && probeHash == hash && probe.Ready {
 		hash = transitionPrefix + hash

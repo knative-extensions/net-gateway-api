@@ -19,21 +19,27 @@ package ingress
 import (
 	"context"
 
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
+	corelisters "k8s.io/client-go/listers/core/v1"
 	"k8s.io/client-go/tools/cache"
 
 	"knative.dev/networking/pkg/apis/networking"
 	ingressinformer "knative.dev/networking/pkg/client/injection/informers/networking/v1alpha1/ingress"
 	ingressreconciler "knative.dev/networking/pkg/client/injection/reconciler/networking/v1alpha1/ingress"
 	networkcfg "knative.dev/networking/pkg/config"
+	kubeclient "knative.dev/pkg/client/injection/kube/client"
 	endpointsinformer "knative.dev/pkg/client/injection/kube/informers/core/v1/endpoints"
 	podinformer "knative.dev/pkg/client/injection/kube/informers/core/v1/pod"
 	"knative.dev/pkg/configmap"
 	"knative.dev/pkg/controller"
+	"knative.dev/pkg/kmeta"
 	"knative.dev/pkg/logging"
 	"knative.dev/pkg/reconciler"
+	gatewayapi "sigs.k8s.io/gateway-api/apis/v1"
 
 	gwapiclient "knative.dev/net-gateway-api/pkg/client/injection/client"
+	backendtlspolicyinformer "knative.dev/net-gateway-api/pkg/client/injection/informers/apis/v1/backendtlspolicy"
 	gatewayinformer "knative.dev/net-gateway-api/pkg/client/injection/informers/apis/v1/gateway"
 	httprouteinformer "knative.dev/net-gateway-api/pkg/client/injection/informers/apis/v1/httproute"
 	referencegrantinformer "knative.dev/net-gateway-api/pkg/client/injection/informers/apis/v1beta1/referencegrant"
@@ -55,17 +61,25 @@ func NewController(
 	logger := logging.FromContext(ctx)
 
 	ingressInformer := ingressinformer.Get(ctx)
+	policyInformer := backendtlspolicyinformer.Get(ctx)
 	httprouteInformer := httprouteinformer.Get(ctx)
 	referenceGrantInformer := referencegrantinformer.Get(ctx)
 	gatewayInformer := gatewayinformer.Get(ctx)
 	endpointsInformer := endpointsinformer.Get(ctx)
 	podInformer := podinformer.Get(ctx)
 
+	trust := ctx.Value(trustInformersKey{}).(trustInformers)
 	c := &Reconciler{
-		gwapiclient:          gwapiclient.Get(ctx),
-		httprouteLister:      httprouteInformer.Lister(),
-		referenceGrantLister: referenceGrantInformer.Lister(),
-		gatewayLister:        gatewayInformer.Lister(),
+		trust: backendTrust{
+			client: kubeclient.Get(ctx).CoreV1(),
+			copies: corelisters.NewConfigMapLister(trust.copies.GetIndexer()),
+			bundle: trust.bundle,
+		},
+		gwapiclient:            gwapiclient.Get(ctx),
+		backendTLSPolicyLister: policyInformer.Lister(),
+		httprouteLister:        httprouteInformer.Lister(),
+		referenceGrantLister:   referenceGrantInformer.Lister(),
+		gatewayLister:          gatewayInformer.Lister(),
 	}
 
 	filterFunc := reconciler.AnnotationFilterFunc(networking.IngressClassAnnotationKey, gatewayAPIIngressClassName, false)
@@ -94,6 +108,56 @@ func NewController(
 
 	ingressInformer.Informer().AddEventHandler(ingressHandler)
 
+	refreshTrust := controller.HandleAll(func(any) {
+		impl.FilteredGlobalResync(filterFunc, ingressInformer.Informer())
+	})
+	trust.bundles.AddEventHandler(refreshTrust)
+	trust.routingCert.AddEventHandler(refreshTrust)
+	// Revisit former owners too. A dropped owner reference may need
+	// restoring, or the Ingress may now be able to release its CA copy.
+	ownerEvents := func(enqueue func(any)) cache.ResourceEventHandlerFuncs {
+		return cache.ResourceEventHandlerFuncs{
+			AddFunc:    enqueue,
+			UpdateFunc: func(old, next any) { enqueue(old); enqueue(next) },
+			DeleteFunc: enqueue,
+		}
+	}
+	enqueueOwners := func(obj any) { enqueueIngressOwners(obj, impl.EnqueueKey) }
+	trust.copies.AddEventHandler(ownerEvents(enqueueOwners))
+
+	// External policies have no Ingress owner to enqueue on removal.
+	enqueuePolicy := func(obj any) {
+		meta, err := kmeta.DeletionHandlingAccessor(obj)
+		if err != nil {
+			return
+		}
+		policy, ok := meta.(*gatewayapi.BackendTLSPolicy)
+		if !ok {
+			return
+		}
+		if managedBackendTLSPolicy(policy) {
+			enqueueOwners(policy)
+			return
+		}
+		ingresses, err := ingressInformer.Lister().Ingresses(policy.Namespace).List(labels.Everything())
+		if err != nil {
+			logger.Errorw("Failed to list Ingresses for external policy", "error", err)
+			return
+		}
+		for _, ing := range ingresses {
+			if !filterFunc(ing) {
+				continue
+			}
+			backends := revisionBackendsOnPort(ing.Namespace, networking.ServiceHTTPSPort, ing.Spec.Rules...)
+			for _, target := range policy.Spec.TargetRefs {
+				if target.Group == "" && target.Kind == "Service" && backends.Has(string(target.Name)) {
+					impl.Enqueue(ing)
+					break
+				}
+			}
+		}
+	}
+	policyInformer.Informer().AddEventHandler(ownerEvents(enqueuePolicy))
 	httprouteInformer.Informer().AddEventHandler(cache.FilteringResourceEventHandler{
 		FilterFunc: filterFunc,
 		Handler:    controller.HandleAll(impl.EnqueueControllerOf),

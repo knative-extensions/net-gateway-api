@@ -26,6 +26,7 @@ Versions to be installed are listed in [`hack/test-env.sh`](hack/test-env.sh).
 
 1. A Kind cluster
 1. Knative serving installed
+1. Gateway API 1.4 or later with the v1 `BackendTLSPolicy` CRD
 1. [`ko`](https://github.com/ko-build/ko) (for installing the net-gateway-api)
 1. [`kubectl`](https://kubernetes.io/docs/tasks/tools/install-kubectl/)
 1. `export KO_DOCKER_REPO=kind.local`
@@ -51,6 +52,13 @@ kubectl patch configmap/config-network \
   --type merge \
   -p '{"data":{"ingress-class":"gateway-api.ingress.networking.knative.dev"}}'
 ```
+
+##### System-internal TLS
+
+With `system-internal-tls: Enabled` in `config-network`, net-gateway-api uses
+[Knative's trust bundle](https://knative.dev/docs/serving/encryption/configure-certmanager-integration/)
+to create a `BackendTLSPolicy` for the `https` port of each Revision Service.
+Your Gateway must support policies on individual Service ports.
 
 ##### (OPTIONAL) Deploy a sample hello world app:
 

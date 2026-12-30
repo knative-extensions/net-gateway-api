@@ -85,6 +85,7 @@ type cancelContext struct {
 }
 
 type workItem struct {
+	backendTLS           bool
 	routeState           *routeState
 	podState             *podState
 	context              context.Context
@@ -110,11 +111,12 @@ type ProbeState struct {
 }
 
 type Backends struct {
-	CallbackKey types.NamespacedName
-	Key         types.NamespacedName
-	Version     string
-	URLs        map[Visibility]URLSet
-	HTTPOption  v1alpha1.HTTPOption
+	BackendTLSPaths sets.Set[string]
+	CallbackKey     types.NamespacedName
+	Key             types.NamespacedName
+	Version         string
+	URLs            map[Visibility]URLSet
+	HTTPOption      v1alpha1.HTTPOption
 }
 
 func (b *Backends) AddURL(v Visibility, u url.URL) {
@@ -228,12 +230,7 @@ func (m *Prober) DoProbes(ctx context.Context, backends Backends) (ProbeState, e
 	}
 
 	logger := logging.FromContext(ctx)
-	ready := m.probeRequest(logger,
-		backends.Version,
-		backends.Key,
-		backends.CallbackKey,
-		targets,
-	)
+	ready := m.probeRequest(logger, backends, targets)
 
 	return ProbeState{
 		Version: backends.Version,
@@ -243,16 +240,14 @@ func (m *Prober) DoProbes(ctx context.Context, backends Backends) (ProbeState, e
 
 func (m *Prober) probeRequest(
 	logger *zap.SugaredLogger,
-	version string,
-	key types.NamespacedName,
-	callbackKey types.NamespacedName,
+	backends Backends,
 	targets []ProbeTarget,
 ) bool {
 	ingCtx, cancel := context.WithCancel(context.Background()) // #nosec G118 -- The route state owns the cancel function until probing is canceled.
 	routeState := &routeState{
-		version:      version,
-		key:          key,
-		callbackKey:  callbackKey,
+		version:      backends.Version,
+		key:          backends.Key,
+		callbackKey:  backends.CallbackKey,
 		lastAccessed: time.Now(),
 		cancel:       cancel,
 	}
@@ -263,6 +258,7 @@ func (m *Prober) probeRequest(
 			for _, url := range target.URLs {
 				workItems[ip] = append(workItems[ip], &workItem{
 					routeState:           routeState,
+					backendTLS:           backends.BackendTLSPaths.Has(url.Path),
 					url:                  url,
 					podIP:                ip,
 					podPort:              target.PodPort,
@@ -329,7 +325,7 @@ func (m *Prober) probeRequest(
 	func() {
 		m.mu.Lock()
 		defer m.mu.Unlock()
-		m.routeStates[key] = routeState
+		m.routeStates[backends.Key] = routeState
 	}()
 	return len(workItems) == 0
 }
@@ -524,6 +520,13 @@ func (m *Prober) onProbingCancellation(routeState *routeState, podState *podStat
 
 func (m *Prober) probeVerifier(item *workItem) prober.Verifier {
 	return func(r *http.Response, _ []byte) (bool, error) {
+		// Gateway API requires a 5xx response for an invalid CA reference in
+		// a BackendTLSPolicy. Knative returns 400 for a plaintext HTTP probe
+		// on its TLS port. Retry the probe in both cases before advancing the rollout.
+		if item.backendTLS && (r.StatusCode == http.StatusBadRequest || r.StatusCode/100 == 5) {
+			return false, fmt.Errorf("backend TLS probe returned HTTP %d", r.StatusCode)
+		}
+
 		// In the happy path, the probe request is forwarded to Activator or Queue-Proxy and the response (HTTP 200)
 		// contains the "K-Network-Hash" header that can be compared with the expected hash. If the hashes match,
 		// probing is successful, if they don't match, a new probe will be sent later.

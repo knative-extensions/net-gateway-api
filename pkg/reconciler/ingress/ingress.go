@@ -33,6 +33,7 @@ import (
 	"knative.dev/networking/pkg/apis/networking/v1alpha1"
 	ingressreconciler "knative.dev/networking/pkg/client/injection/reconciler/networking/v1alpha1/ingress"
 	"knative.dev/networking/pkg/ingress"
+	"knative.dev/pkg/controller"
 	"knative.dev/pkg/network"
 	pkgreconciler "knative.dev/pkg/reconciler"
 
@@ -54,9 +55,11 @@ type Reconciler struct {
 	statusManager status.Manager
 
 	gwapiclient gatewayclientset.Interface
+	trust       backendTrust
 
 	// Listers index properties about resources
-	httprouteLister gatewaylisters.HTTPRouteLister
+	backendTLSPolicyLister gatewaylisters.BackendTLSPolicyLister
+	httprouteLister        gatewaylisters.HTTPRouteLister
 
 	referenceGrantLister gatewaylistersv1beta1.ReferenceGrantLister
 
@@ -67,14 +70,11 @@ var _ ingressreconciler.Interface = (*Reconciler)(nil)
 
 // ReconcileKind implements Interface.ReconcileKind.
 func (c *Reconciler) ReconcileKind(ctx context.Context, ingress *v1alpha1.Ingress) pkgreconciler.Event {
-	reconcileErr := c.reconcileIngress(ctx, ingress)
-
-	if reconcileErr != nil {
+	err := c.reconcileIngress(ctx, ingress)
+	if requeue, _ := controller.IsRequeueKey(err); err != nil && !requeue {
 		ingress.Status.MarkIngressNotReady(notReconciledReason, notReconciledMessage)
-		return reconcileErr
 	}
-
-	return nil
+	return err
 }
 
 // FinalizeKind implements Interface.FinalizeKind
@@ -104,6 +104,12 @@ func (c *Reconciler) reconcileIngress(ctx context.Context, ing *v1alpha1.Ingress
 		return fmt.Errorf("failed to add knative probe header: %w", err)
 	}
 
+	// Prepare the trust policy before publishing a route to a new backend.
+	stalePolicies, err := c.reconcileBackendTLS(ctx, ing)
+	if err != nil {
+		return fmt.Errorf("failed to reconcile backend TLS: %w", backendTLSPolicyWriteError(err))
+	}
+
 	routesReady := true
 
 	desiredRouteNames := sets.New[string]()
@@ -115,9 +121,16 @@ func (c *Reconciler) reconcileIngress(ctx context.Context, ing *v1alpha1.Ingress
 			return err
 		}
 
+		// The installed route can still target the previous revision during
+		// endpoint and transition probes, even after it left the Ingress.
+		retainBackendTLSPolicies(stalePolicies, httproute)
+
 		if isHTTPRouteReady(httproute) {
 			ing.Status.MarkNetworkConfigured()
 
+			if config.FromContext(ctx).Network.SystemInternalTLSEnabled() {
+				probeTargets.BackendTLSPaths = backendTLSProbePaths(httproute, revisionBackendsOnPort(ing.Namespace, networking.ServiceHTTPSPort, rule))
+			}
 			state, err := c.statusManager.DoProbes(ctx, probeTargets)
 			if err != nil {
 				return fmt.Errorf("failed to probe Ingress: %w", err)
@@ -140,12 +153,20 @@ func (c *Reconciler) reconcileIngress(ctx context.Context, ing *v1alpha1.Ingress
 			return fmt.Errorf("failed to list HTTPRoutes: %w", err)
 		}
 		for _, r := range existingRoutes {
-			// Not in the desired set = unnecessary
-			if !desiredRouteNames.Has(r.Name) {
-				if err := c.gwapiclient.GatewayV1().HTTPRoutes(r.Namespace).Delete(ctx, r.Name, metav1.DeleteOptions{}); err != nil && !apierrs.IsNotFound(err) {
+			if desiredRouteNames.Has(r.Name) {
+				continue
+			}
+			if r.DeletionTimestamp == nil {
+				err := c.gwapiclient.GatewayV1().HTTPRoutes(r.Namespace).Delete(ctx, r.Name, metav1.DeleteOptions{})
+				if apierrs.IsNotFound(err) {
+					continue
+				}
+				if err != nil {
 					return fmt.Errorf("failed to delete stale HTTPRoute %s/%s: %w", r.Namespace, r.Name, err)
 				}
 			}
+			// A finalizer can delay removal. The route's deletion requeues the Ingress.
+			retainBackendTLSPolicies(stalePolicies, r)
 		}
 	}
 
@@ -171,6 +192,14 @@ func (c *Reconciler) reconcileIngress(ctx context.Context, ing *v1alpha1.Ingress
 
 	// TODO: check Gateway readiness before reporting Ingress ready
 	if routesReady {
+		// Wait for probes to confirm the Gateway serves the updated routes
+		// before removing trust for backends from the previous configuration.
+		for _, policy := range stalePolicies {
+			if err := c.releaseBackendTLSPolicy(ctx, ing, policy); err != nil {
+				return fmt.Errorf("failed to release BackendTLSPolicy %s/%s: %w", policy.Namespace, policy.Name, backendTLSPolicyWriteError(err))
+			}
+		}
+
 		externalLBs, internalLBs, err := c.lookUpLoadBalancers(ing, pluginConfig)
 		if err != nil {
 			if ok := errors.Is(err, ErrGatewayNotFound); ok {

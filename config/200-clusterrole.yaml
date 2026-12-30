@@ -42,5 +42,8 @@ rules:
     resources: ["httproutes", "referencegrants", "referencepolicies"]
     verbs: ["get", "list", "create", "update", "delete", "patch", "watch"]
   - apiGroups: ["gateway.networking.k8s.io"]
+    resources: ["backendtlspolicies"]
+    verbs: ["list", "watch", "create", "update", "delete"]
+  - apiGroups: ["gateway.networking.k8s.io"]
     resources: ["gateways"]
     verbs: ["get", "list", "update", "patch", "watch"]

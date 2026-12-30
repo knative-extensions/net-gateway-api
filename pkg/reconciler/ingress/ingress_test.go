@@ -42,6 +42,7 @@ import (
 	networkcfg "knative.dev/networking/pkg/config"
 	"knative.dev/networking/pkg/http/header"
 	"knative.dev/networking/pkg/ingress"
+	kubeclient "knative.dev/pkg/client/injection/kube/client"
 	"knative.dev/pkg/configmap"
 	"knative.dev/pkg/controller"
 	"knative.dev/pkg/logging"
@@ -284,8 +285,10 @@ func TestReconcile(t *testing.T) {
 		r := &Reconciler{
 			gwapiclient: fakegwapiclientset.Get(ctx),
 			// Listers index properties about resources
-			httprouteLister: listers.GetHTTPRouteLister(),
-			gatewayLister:   listers.GetGatewayLister(),
+			backendTLSPolicyLister: listers.GetBackendTLSPolicyLister(),
+			trust:                  testBackendTrust(kubeclient.Get(ctx), listers),
+			httprouteLister:        listers.GetHTTPRouteLister(),
+			gatewayLister:          listers.GetGatewayLister(),
 			statusManager: &fakeStatusManager{
 				FakeDoProbes: func(context.Context, status.Backends) (status.ProbeState, error) {
 					return status.ProbeState{Ready: true}, nil
@@ -419,10 +422,12 @@ func TestReconcileTLS(t *testing.T) {
 
 	table.Test(t, GatewayFactory(func(ctx context.Context, listers *Listers, cmw configmap.Watcher, tr *TableRow) controller.Reconciler {
 		r := &Reconciler{
-			gwapiclient:          fakegwapiclientset.Get(ctx),
-			httprouteLister:      listers.GetHTTPRouteLister(),
-			referenceGrantLister: listers.GetReferenceGrantLister(),
-			gatewayLister:        listers.GetGatewayLister(),
+			gwapiclient:            fakegwapiclientset.Get(ctx),
+			backendTLSPolicyLister: listers.GetBackendTLSPolicyLister(),
+			trust:                  testBackendTrust(kubeclient.Get(ctx), listers),
+			httprouteLister:        listers.GetHTTPRouteLister(),
+			referenceGrantLister:   listers.GetReferenceGrantLister(),
+			gatewayLister:          listers.GetGatewayLister(),
 			statusManager: &fakeStatusManager{
 				FakeDoProbes: func(context.Context, status.Backends) (status.ProbeState, error) {
 					return status.ProbeState{Ready: true}, nil
@@ -2634,9 +2639,11 @@ func TestReconcileProbing(t *testing.T) {
 		r := &Reconciler{
 			gwapiclient: fakegwapiclientset.Get(ctx),
 			// Listers index properties about resources
-			httprouteLister: listers.GetHTTPRouteLister(),
-			gatewayLister:   listers.GetGatewayLister(),
-			statusManager:   statusManager,
+			backendTLSPolicyLister: listers.GetBackendTLSPolicyLister(),
+			trust:                  testBackendTrust(kubeclient.Get(ctx), listers),
+			httprouteLister:        listers.GetHTTPRouteLister(),
+			gatewayLister:          listers.GetGatewayLister(),
+			statusManager:          statusManager,
 		}
 		return ingressreconciler.NewReconciler(ctx, logging.FromContext(ctx), fakeingressclient.Get(ctx),
 			listers.GetIngressLister(), controller.GetEventRecorder(ctx), r, gatewayAPIIngressClassName,
@@ -2771,9 +2778,11 @@ func TestReconcileProbingOffClusterGateway(t *testing.T) {
 		r := &Reconciler{
 			gwapiclient: fakegwapiclientset.Get(ctx),
 			// Listers index properties about resources
-			httprouteLister: listers.GetHTTPRouteLister(),
-			gatewayLister:   listers.GetGatewayLister(),
-			statusManager:   statusManager,
+			backendTLSPolicyLister: listers.GetBackendTLSPolicyLister(),
+			trust:                  testBackendTrust(kubeclient.Get(ctx), listers),
+			httprouteLister:        listers.GetHTTPRouteLister(),
+			gatewayLister:          listers.GetGatewayLister(),
+			statusManager:          statusManager,
 		}
 		return ingressreconciler.NewReconciler(ctx, logging.FromContext(ctx), fakeingressclient.Get(ctx),
 			listers.GetIngressLister(), controller.GetEventRecorder(ctx), r, gatewayAPIIngressClassName,

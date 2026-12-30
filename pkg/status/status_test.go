@@ -919,6 +919,25 @@ func TestCancelIngressProbing(t *testing.T) {
 	}
 }
 
+func TestBackendTLSProbeRetriesGatewayErrors(t *testing.T) {
+	for _, code := range []int{http.StatusBadRequest, http.StatusInternalServerError, http.StatusBadGateway, http.StatusServiceUnavailable} {
+		t.Run(http.StatusText(code), func(t *testing.T) {
+			verify := (&Prober{}).probeVerifier(&workItem{
+				backendTLS: true,
+				routeState: &routeState{version: "rev"},
+				logger:     zaptest.NewLogger(t).Sugar(),
+			})
+			if ok, err := verify(&http.Response{StatusCode: code}, nil); ok || err == nil {
+				t.Fatalf("expected HTTP %d to retry, got (%t, %v)", code, ok, err)
+			}
+			resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{header.HashKey: []string{"rev"}}}
+			if ok, err := verify(resp, nil); !ok || err != nil {
+				t.Fatalf("valid response after retry: got (%t, %v)", ok, err)
+			}
+		})
+	}
+}
+
 func TestProbeVerifier(t *testing.T) {
 	const hash = "Hi! I am hash!"
 	prober := NewProber(zaptest.NewLogger(t).Sugar(), nil, nil)
